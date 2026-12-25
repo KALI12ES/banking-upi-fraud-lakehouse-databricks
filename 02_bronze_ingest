@@ -1,0 +1,48 @@
+from pyspark.sql import functions as F
+
+CATALOG = "banking_fraud_dev"
+RAW_VOLUME = f"/Volumes/{CATALOG}/landing/raw_drops"
+CKPT_VOLUME = f"/Volumes/{CATALOG}/landing/checkpoints"
+
+# Create the checkpoints volume if it doesn't exist
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.landing.checkpoints")
+
+CHECKPOINT_BASE = f"{CKPT_VOLUME}/_checkpoints"
+
+# Transactions Bronze (Auto Loader)
+tx_bronze_df = (
+    spark.readStream.format("cloudFiles")
+    .option("cloudFiles.format", "json")
+    .option("cloudFiles.schemaLocation", f"{CHECKPOINT_BASE}/tx_schema")
+    .option("cloudFiles.inferColumnTypes", "true")
+    .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+    .load(f"{RAW_VOLUME}/transactions_*.json")
+    .withColumn("_ingest_ts", F.current_timestamp())
+    .withColumn("_source_file", F.col("_metadata.file_path"))
+)
+
+(
+    tx_bronze_df.writeStream.format("delta")
+    .option("checkpointLocation", f"{CHECKPOINT_BASE}/tx_bronze")
+    .option("mergeSchema", "true")
+    .trigger(availableNow=True)
+    .toTable(f"{CATALOG}.bronze.transactions_raw")
+    .awaitTermination()
+)
+
+# Customers & Merchants snapshots
+customers_df = (
+    spark.read.json(f"{RAW_VOLUME}/customers_*.json")
+    .withColumn("_ingest_ts", F.current_timestamp())
+)
+customers_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(
+    f"{CATALOG}.bronze.customers_raw"
+)
+
+merchants_df = (
+    spark.read.json(f"{RAW_VOLUME}/merchants_*.json")
+    .withColumn("_ingest_ts", F.current_timestamp())
+)
+merchants_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(
+    f"{CATALOG}.bronze.merchants_raw"
+)
