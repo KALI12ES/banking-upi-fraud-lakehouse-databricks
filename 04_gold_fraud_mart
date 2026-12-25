@@ -1,0 +1,54 @@
+%sql
+CREATE OR REPLACE TABLE banking_fraud_dev.gold.fact_transaction_risk
+CLUSTER BY (tx_date, customer_id)
+AS
+WITH enriched AS (
+    SELECT
+        t.transaction_id,
+        t.customer_id,
+        t.merchant_id,
+        t.channel,
+        t.amount_inr,
+        t.currency,
+        t.city,
+        t.status,
+        t.event_ts,
+        t.tx_date,
+        c.kyc_tier,
+        c.avg_tx_inr,
+        m.category AS merchant_category,
+        m.risk_tier AS merchant_risk_tier,
+        COUNT(*) OVER (
+            PARTITION BY t.customer_id
+            ORDER BY unix_timestamp(t.event_ts)
+            RANGE BETWEEN 600 PRECEDING AND CURRENT ROW
+        ) AS tx_count_10m,
+        LAG(t.city) OVER (PARTITION BY t.customer_id ORDER BY t.event_ts) AS prev_city,
+        LAG(t.event_ts) OVER (PARTITION BY t.customer_id ORDER BY t.event_ts) AS prev_event_ts
+    FROM banking_fraud_dev.silver.transactions_clean t
+    LEFT JOIN banking_fraud_dev.silver.dim_customers_scd2 c
+      ON t.customer_id = c.customer_id AND c.is_current = true
+    LEFT JOIN banking_fraud_dev.bronze.merchants_raw m
+      ON t.merchant_id = m.merchant_id
+)
+SELECT
+    *,
+    CASE
+        WHEN amount_inr > avg_tx_inr * 3 AND tx_count_10m >= 3 THEN 'HIGH_VELOCITY_SPIKE'
+        WHEN prev_city IS NOT NULL AND prev_city <> city
+             AND (unix_timestamp(event_ts) - unix_timestamp(prev_event_ts)) < 1800 THEN 'GEO_IMPOSSIBLE_JUMP'
+        WHEN merchant_risk_tier = 'HIGH' AND amount_inr > avg_tx_inr * 2 THEN 'HIGH_RISK_MERCHANT_SPIKE'
+        ELSE 'NORMAL'
+    END AS risk_flag
+FROM enriched;
+
+-- Reconciliation / audit summary
+CREATE OR REPLACE TABLE banking_fraud_dev.gold.pipeline_reconciliation AS
+SELECT
+    current_timestamp() AS check_ts,
+    (SELECT COUNT(*) FROM banking_fraud_dev.bronze.transactions_raw) AS bronze_tx_count,
+    (SELECT COUNT(*) FROM banking_fraud_dev.silver.transactions_clean) AS silver_clean_count,
+    (SELECT COUNT(*) FROM banking_fraud_dev.silver.transactions_quarantine) AS silver_quarantine_count,
+    (SELECT COUNT(*) FROM banking_fraud_dev.gold.fact_transaction_risk WHERE risk_flag <> 'NORMAL') AS flagged_tx_count;
+
+OPTIMIZE banking_fraud_dev.gold.fact_transaction_risk;
