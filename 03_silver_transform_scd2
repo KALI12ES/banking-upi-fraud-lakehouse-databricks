@@ -1,0 +1,105 @@
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+CATALOG = "banking_fraud_dev"
+
+bronze_tx = spark.table(f"{CATALOG}.bronze.transactions_raw")
+
+valid_tx = bronze_tx.filter(
+    F.col("transaction_id").isNotNull()
+    & F.col("customer_id").isNotNull()
+    & F.col("amount_inr").isNotNull()
+    & (F.col("amount_inr") > 0)
+)
+
+quarantine_tx = bronze_tx.filter(
+    F.col("transaction_id").isNull()
+    | F.col("customer_id").isNull()
+    | F.col("amount_inr").isNull()
+    | (F.col("amount_inr") <= 0)
+).withColumn("_quarantine_reason", F.lit("NULL_KEY_OR_NON_POSITIVE_AMOUNT"))
+
+quarantine_tx.write.mode("append").saveAsTable(f"{CATALOG}.silver.transactions_quarantine")
+
+w = Window.partitionBy("transaction_id").orderBy(
+    F.col("event_ts").desc(), F.col("_ingest_ts").desc()
+)
+dedup_tx = (
+    valid_tx.withColumn("_rn", F.row_number().over(w))
+    .filter(F.col("_rn") == 1)
+    .drop("_rn")
+    .withColumn("event_ts", F.to_timestamp("event_ts"))
+    .withColumn("tx_date", F.to_date("event_ts"))
+)
+
+dedup_tx.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(
+    f"{CATALOG}.silver.transactions_clean"
+)
+
+# Initialize SCD Type 2 customer dimension if not exists
+spark.sql(f"""
+CREATE TABLE IF NOT EXISTS {CATALOG}.silver.dim_customers_scd2 (
+    customer_id STRING,
+    full_name STRING,
+    email STRING,
+    phone STRING,
+    pan_masked STRING,
+    kyc_tier STRING,
+    home_city STRING,
+    avg_tx_inr DOUBLE,
+    row_hash STRING,
+    effective_start_ts TIMESTAMP,
+    effective_end_ts TIMESTAMP,
+    is_current BOOLEAN
+) USING DELTA
+""")
+
+spark.sql(f"""
+CREATE OR REPLACE TEMP VIEW stg_customers AS
+SELECT
+    customer_id,
+    full_name,
+    email,
+    phone,
+    pan_masked,
+    kyc_tier,
+    home_city,
+    avg_tx_inr,
+    sha2(concat_ws('||', kyc_tier, home_city, cast(avg_tx_inr AS STRING)), 256) AS row_hash,
+    current_timestamp() AS eff_ts
+FROM {CATALOG}.bronze.customers_raw
+""")
+
+# Expire changed rows + insert new/changed versions (idempotent pattern)
+spark.sql(f"""
+MERGE INTO {CATALOG}.silver.dim_customers_scd2 AS target
+USING (
+    SELECT s.customer_id AS merge_key, s.*
+    FROM stg_customers s
+    JOIN {CATALOG}.silver.dim_customers_scd2 t
+      ON s.customer_id = t.customer_id
+     AND t.is_current = true
+     AND s.row_hash <> t.row_hash
+
+    UNION ALL
+
+    SELECT NULL AS merge_key, s.*
+    FROM stg_customers s
+    LEFT JOIN {CATALOG}.silver.dim_customers_scd2 t
+      ON s.customer_id = t.customer_id
+     AND t.is_current = true
+    WHERE t.customer_id IS NULL OR s.row_hash <> t.row_hash
+) AS updates
+ON target.customer_id = updates.merge_key AND target.is_current = true
+WHEN MATCHED THEN UPDATE SET
+    target.effective_end_ts = updates.eff_ts,
+    target.is_current = false
+WHEN NOT MATCHED THEN INSERT (
+    customer_id, full_name, email, phone, pan_masked, kyc_tier, home_city, avg_tx_inr,
+    row_hash, effective_start_ts, effective_end_ts, is_current
+) VALUES (
+    updates.customer_id, updates.full_name, updates.email, updates.phone, updates.pan_masked,
+    updates.kyc_tier, updates.home_city, updates.avg_tx_inr, updates.row_hash,
+    updates.eff_ts, TIMESTAMP '9999-12-31 23:59:59', true
+)
+""")
