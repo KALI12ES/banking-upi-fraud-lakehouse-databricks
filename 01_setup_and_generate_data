@@ -1,0 +1,109 @@
+import json
+import math
+import os
+import random
+from datetime import datetime, timedelta, timezone
+
+CATALOG = "banking_fraud_dev"
+VOLUME_PATH = f"/Volumes/{CATALOG}/landing/raw_drops"
+
+# 1. Create Unity Catalog structure
+spark.sql(f"CREATE CATALOG IF NOT EXISTS {CATALOG}")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.landing")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.bronze")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.silver")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.gold")
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.landing.raw_drops")
+
+os.makedirs(VOLUME_PATH, exist_ok=True)
+random.seed(42)
+
+# 2. Generate reference snapshots (customers + merchants)
+cities = [
+    ("Bengaluru", 12.9716, 77.5946),
+    ("Hyderabad", 17.3850, 78.4867),
+    ("Mumbai", 19.0760, 72.8777),
+    ("Delhi", 28.6139, 77.2090),
+    ("Chennai", 13.0827, 80.2707),
+]
+
+customers = []
+for i in range(1, 501):
+    home_city, lat, lon = random.choice(cities)
+    customers.append({
+        "customer_id": f"CUST_{i:04d}",
+        "full_name": f"Customer {i}",
+        "email": f"cust{i}@bankmail.in",
+        "phone": f"+9198{i:08d}"[:13],
+        "pan_masked": f"ABCDE{1000+i}F",
+        "kyc_tier": random.choice(["STANDARD", "FULL_KYC", "VIP"]),
+        "home_city": home_city,
+        "avg_tx_inr": round(random.uniform(400, 12000), 2),
+        "updated_at": "2026-12-20T00:00:00Z",
+    })
+
+merchants = [
+    {"merchant_id": f"MER_{m:03d}", "category": random.choice(["UPI_P2M", "ECOM", "TRAVEL", "FUEL", "GROCERY"]), "risk_tier": random.choice(["LOW", "MEDIUM", "HIGH"])}
+    for m in range(1, 61)
+]
+
+with open(f"{VOLUME_PATH}/customers_batch_01.json", "w") as f:
+    for r in customers:
+        f.write(json.dumps(r) + "\n")
+
+with open(f"{VOLUME_PATH}/merchants_batch_01.json", "w") as f:
+    for r in merchants:
+        f.write(json.dumps(r) + "\n")
+
+# 3. Generate messy UPI/banking transactions (duplicates, nulls, late arrivals, schema drift)
+base_ts = datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc)
+tx_rows = []
+
+for t in range(1, 5001):
+    cust = random.choice(customers)
+    merch = random.choice(merchants)
+    city, lat, lon = random.choice(cities)
+
+    # Inject realistic anomalies (~4% fraud/spike, ~2% bad records, ~3% late arrivals)
+    is_spike = random.random() < 0.04
+    amount = round(cust["avg_tx_inr"] * (random.uniform(4.5, 9.0) if is_spike else random.uniform(0.2, 1.8)), 2)
+
+    tx_time = base_ts + timedelta(minutes=random.randint(0, 1439))
+    if random.random() < 0.03:
+        tx_time -= timedelta(hours=random.randint(6, 36))  # late-arriving event
+
+    row = {
+        "transaction_id": f"TXN_{t:07d}",
+        "customer_id": cust["customer_id"],
+        "merchant_id": merch["merchant_id"],
+        "channel": random.choice(["UPI", "IMPS", "NEFT", "CARD"]),
+        "amount_inr": -amount if random.random() < 0.008 else amount,  # bad negative amount
+        "currency": "INR",
+        "city": city,
+        "lat": lat + random.uniform(-0.05, 0.05),
+        "lon": lon + random.uniform(-0.05, 0.05),
+        "status": random.choice(["SUCCESS", "SUCCESS", "SUCCESS", "PENDING", "FAILED"]),
+        "event_ts": tx_time.isoformat(),
+    }
+
+    # Schema drift sample on later batch rows
+    if random.random() < 0.02:
+        row["device_fingerprint"] = f"dev_{random.randint(1000, 9999)}"
+
+    # Null account/customer test case
+    if random.random() < 0.007:
+        row["customer_id"] = None
+
+    tx_rows.append(row)
+
+# Inject exact duplicates + late status update
+for dup in random.sample(tx_rows, 80):
+    dup_copy = dict(dup)
+    dup_copy["status"] = "SUCCESS"
+    tx_rows.append(dup_copy)
+
+with open(f"{VOLUME_PATH}/transactions_batch_01.json", "w") as f:
+    for r in tx_rows:
+        f.write(json.dumps(r) + "\n")
+
+print(f"Wrote {len(tx_rows)} transaction records to {VOLUME_PATH}")
